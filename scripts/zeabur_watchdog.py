@@ -7,6 +7,7 @@ without installing the application dependencies.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -19,6 +20,11 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
+
+PRIVATE_CHAT_FINGERPRINTS = {
+    "f89363e19dc94cbf0efca22819046503fff16809b75b8d4e185ad1b3f5d12be4",
+    "d5d5c5b0a9cea8aa8fb3f0979e5ac342e99ff1f8bd9f90b1b562c00bf496abc8",
+}
 
 ZEABUR_GRAPHQL = "https://api.zeabur.com/graphql"
 DEFAULT_PROJECT_ID = "69856f0c2e156a6efa59a9a9"
@@ -733,7 +739,8 @@ def evaluate_cs_outbound_records(
     }
 
 
-def send_feishu(text: str, dry_run: bool, card: dict[str, Any] | None = None) -> bool:
+def send_feishu(text: str, dry_run: bool, card: dict[str, Any] | None = None,
+                targets: list[tuple[str, str]] | None = None) -> bool:
     app_id = os.getenv("FEISHU_NOTIFY_APP_ID", "").strip()
     app_secret = os.getenv("FEISHU_NOTIFY_APP_SECRET", "").strip()
     open_ids = split_targets(os.getenv("FEISHU_NOTIFY_OPEN_ID", ""))
@@ -749,19 +756,20 @@ def send_feishu(text: str, dry_run: bool, card: dict[str, Any] | None = None) ->
     sent = 0
     msg_type = "interactive" if card else "text"
     content = card if card else {"text": text}
-    for receive_type, receive_ids in (("open_id", open_ids), ("chat_id", chat_ids)):
-        for receive_id in receive_ids:
-            http_json(
-                f"https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type={receive_type}",
-                {
-                    "receive_id": receive_id,
-                    "msg_type": msg_type,
-                    "content": json.dumps(content, ensure_ascii=False),
-                },
-                headers={"Authorization": f"Bearer {token}"},
-                timeout=20,
-            )
-            sent += 1
+    if targets is None:
+        targets = [("open_id", rid) for rid in open_ids] + [("chat_id", rid) for rid in chat_ids]
+    for receive_type, receive_id in targets:
+        http_json(
+            f"https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type={receive_type}",
+            {
+                "receive_id": receive_id,
+                "msg_type": msg_type,
+                "content": json.dumps(content, ensure_ascii=False),
+            },
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=20,
+        )
+        sent += 1
     return sent > 0
 
 
@@ -1244,6 +1252,22 @@ def run_once(args: argparse.Namespace) -> dict[str, Any]:
     elif restart_candidates and not args.auto_restart_services:
         restart_actions.append("skip service restart: disabled")
 
+    # Keep the business audit intact. Only the designated private conversation
+    # opts into reduced notifications. Fingerprints keep private IDs out of Git.
+    recipients = [(kind, rid) for kind, env in (("open_id", "FEISHU_NOTIFY_OPEN_ID"),
+                                                ("chat_id", "FEISHU_NOTIFY_CHAT_ID"))
+                  for rid in split_targets(os.getenv(env, ""))]
+    private_targets = [target for target in recipients
+                       if hashlib.sha256(target[1].encode()).hexdigest() in PRIVATE_CHAT_FINGERPRINTS
+                       and os.getenv("FEISHU_NOTIFY_APP_ID") == "cli_a9f6ae86fce8dbd8"]
+    previous = state.get("private_cs_evidence", {})
+    current_cs = {issue.key: hashlib.sha256(issue.message.encode()).hexdigest() for issue in issues
+                  if issue.key.startswith(("cs_outbound_audit_time_missing:", "cs_outbound_missing_proof:"))}
+    audit_complete = cs_audit_summary.get("enabled") and not cs_audit_summary.get("error") and not any(
+        issue.key in ("cs_outbound_audit_source_time_missing", "cs_outbound_audit_baseline_missing")
+        for issue in issues)
+    remembered = ({key: value for key, value in previous.items() if key in current_cs}
+                  if audit_complete else dict(previous))
     fired_alert = False
     if issues:
         alert_state = state.setdefault("alerts", {})
@@ -1255,20 +1279,35 @@ def run_once(args: argparse.Namespace) -> dict[str, Any]:
         if suppressed:
             safe_print("Alerts suppressed by per-issue cooldown: " + "|".join(sorted(suppressed)))
         if due_issues:
-            alert_text = format_alert(due_issues, restart_actions, server, probes)
-            alert_cards = build_alert_cards(due_issues, restart_actions, server, probes)
-            send_results = [
-                send_feishu(alert_text, dry_run=args.dry_run, card=card)
-                for card in alert_cards
-            ]
+            batches = [(due_issues, None)]
+            if private_targets:
+                private_issues = [issue for issue in due_issues
+                                  if not (issue.key == "zeabur_query_error"
+                                          and "ERROR_INVALID_TOKEN" in issue.message
+                                          and probes and all(p.ok for p in probes.values()))
+                                  and not (issue.key in current_cs and previous.get(issue.key) == current_cs[issue.key])]
+                other_targets = [target for target in recipients if target not in private_targets]
+                batches = [(private_issues, private_targets)]
+                if other_targets:
+                    batches.append((due_issues, other_targets))
+            send_results = []
+            for selected, targets in batches:
+                for card in build_alert_cards(selected, restart_actions, server, probes):
+                    options = {"targets": targets} if targets is not None else {}
+                    send_results.append(send_feishu(format_alert(selected, restart_actions, server, probes),
+                                                    dry_run=args.dry_run, card=card, **options))
             fired_alert = bool(send_results) and all(send_results)
-            if fired_alert:
+            if all(send_results):
+                if private_targets and not args.dry_run:
+                    remembered.update({issue.key: current_cs[issue.key] for issue in due_issues if issue.key in current_cs})
                 for issue in due_issues:
                     mark_fired(alert_state, issue.key, now)
                 mark_seen_deployment_failures(state.setdefault("deployments", {}), deployment_issues, now)
         else:
             mark_seen_deployment_failures(state.setdefault("deployments", {}), deployment_issues, now)
 
+    if private_targets and not args.dry_run:
+        state["private_cs_evidence"] = remembered
     save_state(args.state_file, state)
     summary = {
         "ok": not issues,
