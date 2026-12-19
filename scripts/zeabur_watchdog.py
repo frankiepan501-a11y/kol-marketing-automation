@@ -1259,7 +1259,7 @@ def run_once(args: argparse.Namespace) -> dict[str, Any]:
                   for rid in split_targets(os.getenv(env, ""))]
     private_targets = [target for target in recipients
                        if hashlib.sha256(target[1].encode()).hexdigest() in PRIVATE_CHAT_FINGERPRINTS
-                       and os.getenv("FEISHU_NOTIFY_APP_ID") == "cli_a9f6ae86fce8dbd8"]
+                       and os.getenv("FEISHU_NOTIFY_APP_ID", "").strip() == "cli_a9f6ae86fce8dbd8"]
     previous = state.get("private_cs_evidence", {})
     current_cs = {issue.key: hashlib.sha256(issue.message.encode()).hexdigest() for issue in issues
                   if issue.key.startswith(("cs_outbound_audit_time_missing:", "cs_outbound_missing_proof:"))}
@@ -1268,6 +1268,17 @@ def run_once(args: argparse.Namespace) -> dict[str, Any]:
         for issue in issues)
     remembered = ({key: value for key, value in previous.items() if key in current_cs}
                   if audit_complete else dict(previous))
+    # Track only the two old endpoints. Never fold deployment, restart or new service failures into this group.
+    legacy = {}
+    for issue in issues:
+        if issue.key == "zeabur_query_error" and "ERROR_INVALID_TOKEN" in issue.message:
+            legacy[issue.key] = "invalid_token"
+        elif issue.key in ("health_fail:n8n-hual", "health_fail:kol-automation"):
+            probe = probes.get(issue.key.split(":", 1)[1])
+            if probe:
+                legacy[issue.key] = str(probe.status) + ":" + hashlib.sha256(probe.error.encode()).hexdigest()
+    last_legacy = state.get("private_legacy_faults", {})
+    pending_legacy = {k: v for k, v in last_legacy.items() if k in legacy}
     fired_alert = False
     if issues:
         alert_state = state.setdefault("alerts", {})
@@ -1282,7 +1293,8 @@ def run_once(args: argparse.Namespace) -> dict[str, Any]:
             batches = [(due_issues, None)]
             if private_targets:
                 private_issues = [issue for issue in due_issues
-                                  if not (issue.key == "zeabur_query_error"
+                                  if not (issue.key in legacy and last_legacy.get(issue.key) == legacy[issue.key] and not any(a.startswith("restart ") for a in restart_actions))
+                                  and not (issue.key == "zeabur_query_error"
                                           and "ERROR_INVALID_TOKEN" in issue.message
                                           and probes and all(p.ok for p in probes.values()))
                                   and not (issue.key in current_cs and previous.get(issue.key) == current_cs[issue.key])]
@@ -1299,6 +1311,7 @@ def run_once(args: argparse.Namespace) -> dict[str, Any]:
             fired_alert = bool(send_results) and all(send_results)
             if all(send_results):
                 if private_targets and not args.dry_run:
+                    pending_legacy.update({i.key: legacy[i.key] for i in private_issues if i.key in legacy})
                     remembered.update({issue.key: current_cs[issue.key] for issue in due_issues if issue.key in current_cs})
                 for issue in due_issues:
                     mark_fired(alert_state, issue.key, now)
@@ -1308,6 +1321,7 @@ def run_once(args: argparse.Namespace) -> dict[str, Any]:
 
     if private_targets and not args.dry_run:
         state["private_cs_evidence"] = remembered
+        state["private_legacy_faults"] = pending_legacy
     save_state(args.state_file, state)
     summary = {
         "ok": not issues,
