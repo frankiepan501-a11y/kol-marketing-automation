@@ -891,6 +891,7 @@ def build_alert_card(
     restarts: list[str],
     server: dict[str, Any],
     probes: dict[str, ProbeResult],
+    *, limit: int = MAX_CARD_ISSUES,
 ) -> dict[str, Any]:
     status = (server.get("status") or {}) if server else {}
     cpu = pct(status.get("usedCPU"), status.get("totalCPU"))
@@ -987,6 +988,8 @@ def build_alert_card(
 
     elements.append({"tag": "hr"})
     if cs_only:
+        if limit > MAX_CARD_ISSUES:
+            elements = [e for e in elements if "fields" not in e]
         action_lines = ["**本次需要处理**"]
         integrity_keys = {
             "cs_outbound_audit_baseline_missing",
@@ -1024,20 +1027,20 @@ def build_alert_card(
     )
     elements.append({"tag": "hr"})
 
-    for issue in issues[:MAX_CARD_ISSUES]:
+    for issue in issues[:limit]:
         elements.append(
             {
                 "tag": "div",
                 "text": {"tag": "lark_md", "content": issue_to_card_markdown(issue)},
             }
         )
-    if len(issues) > MAX_CARD_ISSUES:
+    if len(issues) > limit:
         elements.append(
             {
                 "tag": "div",
                 "text": {
                     "tag": "lark_md",
-                    "content": f"还有 {len(issues) - MAX_CARD_ISSUES} 个异常未展开，请查看 GitHub Run summary。",
+                    "content": f"还有 {len(issues) - limit} 个异常未展开，请查看 GitHub Run summary。",
                 },
             }
         )
@@ -1079,6 +1082,7 @@ def build_alert_cards(
     restarts: list[str],
     server: dict[str, Any],
     probes: dict[str, ProbeResult],
+    *, limit: int = MAX_CARD_ISSUES,
 ) -> list[dict[str, Any]]:
     """Build enough cards for every CS record link to be directly actionable."""
     cs_issues = [issue for issue in issues if issue.key.startswith("cs_outbound_")]
@@ -1086,19 +1090,20 @@ def build_alert_cards(
     cards: list[dict[str, Any]] = []
     if other_issues:
         cards.append(build_alert_card(other_issues, restarts, server, probes))
-    for offset in range(0, len(cs_issues), MAX_CARD_ISSUES):
-        chunk = cs_issues[offset : offset + MAX_CARD_ISSUES]
+    for offset in range(0, len(cs_issues), limit):
+        chunk = cs_issues[offset : offset + limit]
         card = build_alert_card(
             chunk,
             [] if other_issues else restarts,
             server,
             {} if other_issues else probes,
+            limit=limit,
         )
-        total_cards = (len(cs_issues) + MAX_CARD_ISSUES - 1) // MAX_CARD_ISSUES
+        total_cards = (len(cs_issues) + limit - 1) // limit
         if total_cards > 1:
             card["header"]["title"]["content"] = (
                 f"🟠 [AUDIT·P1] 客服工单出站凭证异常 · 共{len(cs_issues)}条 "
-                f"（第{offset // MAX_CARD_ISSUES + 1}/{total_cards}卡）"
+                f"（第{offset // limit + 1}/{total_cards}卡）"
             )
         cards.append(card)
     return cards
@@ -1304,7 +1309,9 @@ def run_once(args: argparse.Namespace) -> dict[str, Any]:
                     batches.append((due_issues, other_targets))
             send_results = []
             for selected, targets in batches:
-                for card in build_alert_cards(selected, restart_actions, server, probes):
+                # Keep the private CS digest together without hiding any record links.
+                limit = 12 if targets is private_targets else MAX_CARD_ISSUES
+                for card in build_alert_cards(selected, restart_actions, server, probes, limit=limit):
                     options = {"targets": targets} if targets is not None else {}
                     send_results.append(send_feishu(format_alert(selected, restart_actions, server, probes),
                                                     dry_run=args.dry_run, card=card, **options))
