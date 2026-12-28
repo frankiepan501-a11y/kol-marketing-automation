@@ -1292,6 +1292,7 @@ def run_once(args: argparse.Namespace) -> dict[str, Any]:
                 legacy[issue.key] = str(probe.status) + ":" + hashlib.sha256(probe.error.encode()).hexdigest()
     last_legacy = state.get("private_legacy_faults", {})
     pending_legacy = {k: v for k, v in last_legacy.items() if k in legacy}
+    delivery_failed = False
     fired_alert = False
     if issues:
         alert_state = state.setdefault("alerts", {})
@@ -1323,6 +1324,7 @@ def run_once(args: argparse.Namespace) -> dict[str, Any]:
                     options = {"targets": targets} if targets is not None else {}
                     send_results.append(send_feishu(format_alert(selected, restart_actions, server, probes),
                                                     dry_run=args.dry_run, card=card, **options))
+            delivery_failed = not all(send_results)
             fired_alert = bool(send_results) and all(send_results)
             if all(send_results):
                 if private_targets and not args.dry_run:
@@ -1339,7 +1341,11 @@ def run_once(args: argparse.Namespace) -> dict[str, Any]:
         state["private_legacy_faults"] = pending_legacy
     save_state(args.state_file, state)
     summary = {
-        "ok": not issues,
+        # Scheduled runner status is independent from reported ticket findings.
+        "ok": (not issues if not cs_only_mode else bool(audit_complete)
+               and not delivery_failed and all(i.key in current_cs for i in issues)),
+        "business_ok": not issues,
+        "notification_failed": delivery_failed,
         "issue_count": len(issues),
         "issues": [issue.__dict__ for issue in issues],
         "alert_sent": fired_alert,
