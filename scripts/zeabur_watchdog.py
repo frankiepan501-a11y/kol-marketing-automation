@@ -1116,69 +1116,77 @@ def service_status_map(services: list[dict[str, Any]]) -> dict[str, dict[str, An
 def run_once(args: argparse.Namespace) -> dict[str, Any]:
     now = utc_now_ts()
     state = load_state(args.state_file)
-    services_cfg = load_json_env("WATCHDOG_SERVICES_JSON", DEFAULT_SERVICES)
-    issues: list[Issue] = []
-    try:
-        data = zeabur_graphql(SERVER_QUERY, {"projectID": args.project_id})
-    except Exception as exc:
-        # The CS proof audit is intentionally independent of Zeabur. A stale
-        # Zeabur credential must raise its own alert, but must not prevent the
-        # direct Feishu Base audit from running and writing a fresh summary.
-        data = {}
-        issues.append(
-            Issue(
-                "zeabur_query_error",
-                "critical",
-                f"Zeabur control-plane query failed: {trim_text(str(exc), 180)}",
-                "Zeabur API",
-            )
-        )
-    servers = data.get("servers") or []
-    server = next((s for s in servers if s.get("_id") == args.server_id), servers[0] if servers else {})
-    project_services = ((data.get("project") or {}).get("services") or [])
-    service_by_id = service_status_map(project_services)
-
-    if server:
-        issues.extend(evaluate_server(server))
-    server_online = bool((server.get("status") or {}).get("isOnline")) and (
-        (server.get("status") or {}).get("vmStatus") in (None, "RUNNING")
-    )
-
-    probes: dict[str, ProbeResult] = {}
-    restart_actions: list[str] = []
-    restart_candidates: list[dict[str, Any]] = []
-    deployment_issues: list[Issue] = []
-    for svc in services_cfg:
-        name = svc["name"]
-        service_id = svc["service_id"]
-        service = service_by_id.get(service_id) or {}
-        service_status = service.get("status")
-        if service_status and service_status != "RUNNING":
+    # The scheduled CS audit moved off Zeabur. Never probe or restart the
+    # retired resources in this mode. Keep standalone diagnostics separate.
+    cs_only_mode = getattr(args, "check_cs_outbound", False) and env_bool("WATCHDOG_CS_ONLY", os.getenv("GITHUB_EVENT_NAME") == "schedule")
+    if cs_only_mode:
+        server, project_services, probes = {}, [], {}
+        server_online = False
+        issues, restart_actions, restart_candidates, deployment_issues = [], [], [], []
+    else:
+        services_cfg = load_json_env("WATCHDOG_SERVICES_JSON", DEFAULT_SERVICES)
+        issues: list[Issue] = []
+        try:
+            data = zeabur_graphql(SERVER_QUERY, {"projectID": args.project_id})
+        except Exception as exc:
+            # The CS proof audit is intentionally independent of Zeabur. A stale
+            # Zeabur credential must raise its own alert, but must not prevent the
+            # direct Feishu Base audit from running and writing a fresh summary.
+            data = {}
             issues.append(
                 Issue(
-                    f"service_status:{name}",
+                    "zeabur_query_error",
                     "critical",
-                    f"{name} service status={service_status}",
-                    name,
+                    f"Zeabur control-plane query failed: {trim_text(str(exc), 180)}",
+                    "Zeabur API",
                 )
             )
-            if svc.get("restart_on_fail"):
-                restart_candidates.append(svc)
-        health_url = svc.get("health_url")
-        if health_url:
-            probe = probe_url(health_url, timeout=args.health_timeout)
-            probes[name] = probe
-            if not probe.ok:
+        servers = data.get("servers") or []
+        server = next((s for s in servers if s.get("_id") == args.server_id), servers[0] if servers else {})
+        project_services = ((data.get("project") or {}).get("services") or [])
+        service_by_id = service_status_map(project_services)
+
+        if server:
+            issues.extend(evaluate_server(server))
+        server_online = bool((server.get("status") or {}).get("isOnline")) and (
+            (server.get("status") or {}).get("vmStatus") in (None, "RUNNING")
+        )
+
+        probes: dict[str, ProbeResult] = {}
+        restart_actions: list[str] = []
+        restart_candidates: list[dict[str, Any]] = []
+        deployment_issues: list[Issue] = []
+        for svc in services_cfg:
+            name = svc["name"]
+            service_id = svc["service_id"]
+            service = service_by_id.get(service_id) or {}
+            service_status = service.get("status")
+            if service_status and service_status != "RUNNING":
                 issues.append(
                     Issue(
-                        f"health_fail:{name}",
+                        f"service_status:{name}",
                         "critical",
-                        f"{name} health probe failed: {probe.error or probe.status}",
+                        f"{name} service status={service_status}",
                         name,
                     )
                 )
                 if svc.get("restart_on_fail"):
                     restart_candidates.append(svc)
+            health_url = svc.get("health_url")
+            if health_url:
+                probe = probe_url(health_url, timeout=args.health_timeout)
+                probes[name] = probe
+                if not probe.ok:
+                    issues.append(
+                        Issue(
+                            f"health_fail:{name}",
+                            "critical",
+                            f"{name} health probe failed: {probe.error or probe.status}",
+                            name,
+                        )
+                    )
+                    if svc.get("restart_on_fail"):
+                        restart_candidates.append(svc)
 
     cs_audit_summary: dict[str, Any] = {"enabled": False}
     if getattr(args, "check_cs_outbound", False):
@@ -1199,7 +1207,7 @@ def run_once(args: argparse.Namespace) -> dict[str, Any]:
                 )
             )
 
-    if getattr(args, "check_deployments", True):
+    if not cs_only_mode and getattr(args, "check_deployments", True):
         deployment_state = state.setdefault("deployments", {})
         prune_seen_deployments(
             deployment_state,
