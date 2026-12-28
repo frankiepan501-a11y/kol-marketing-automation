@@ -32,16 +32,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Report optional Zeabur credential status
-        env:
-          ZEABUR_API_KEY: ${{ secrets.ZEABUR_API_KEY }}
-        run: |
-          if [ -z "$ZEABUR_API_KEY" ]; then
-            echo "::warning::ZEABUR_API_KEY secret is missing; Zeabur checks will report an issue, but the independent customer-service audit will still run."
-          else
-            echo "ZEABUR_API_KEY is configured."
-          fi
-
+      # No legacy platform credential is required; the independent customer-service audit will still run.
       - name: Restore watchdog state
         uses: actions/cache/restore@v4
         with:
@@ -52,27 +43,18 @@ jobs:
 
       - name: Run watchdog
         env:
-          ZEABUR_API_KEY: ${{ secrets.ZEABUR_API_KEY }}
           FEISHU_NOTIFY_APP_ID: ${{ secrets.FEISHU_NOTIFY_APP_ID }}
           FEISHU_NOTIFY_APP_SECRET: ${{ secrets.FEISHU_NOTIFY_APP_SECRET }}
           FEISHU_NOTIFY_OPEN_ID: ${{ secrets.FEISHU_NOTIFY_OPEN_ID }}
           FEISHU_NOTIFY_CHAT_ID: ${{ secrets.FEISHU_NOTIFY_CHAT_ID }}
           WATCHDOG_STATE_FILE: .watchdog-state/zeabur_watchdog_state.json
           WATCHDOG_SUMMARY_FILE: .watchdog-state/zeabur_watchdog_summary.json
-          WATCHDOG_AUTO_RESTART_SERVICES: "true"
-          WATCHDOG_CHECK_DEPLOYMENTS: "true"
-          WATCHDOG_DEPLOYMENTS_PER_SERVICE: "10"
-          WATCHDOG_DEPLOYMENT_LOOKBACK_MINUTES: "360"
-          WATCHDOG_DEPLOYMENT_FAILURE_STATUSES: "FAILED"
-          WATCHDOG_INCLUDE_BUILD_LOGS: "true"
+          WATCHDOG_CS_ONLY: "true"
           WATCHDOG_CHECK_CS_OUTBOUND: "true"
           CS_AUDIT_APP_TOKEN: "J2fibLgBZaLGTNsQOPHcQXLonZe"
           CS_AUDIT_TABLE_ID: "tblAhXMA9uDbGEMS"
           CS_AUDIT_NOT_BEFORE_MS: "1788953431000"
-          WATCHDOG_ZEABUR_API_RETRIES: "3"
-          WATCHDOG_HEALTH_RETRIES: "2"
           WATCHDOG_ALERT_COOLDOWN_MINUTES: "60"
-          WATCHDOG_RESTART_COOLDOWN_MINUTES: "60"
           WATCHDOG_FAIL_ON_ISSUE: "false"
           WATCHDOG_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
         run: |
