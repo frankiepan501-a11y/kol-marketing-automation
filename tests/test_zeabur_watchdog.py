@@ -1,6 +1,9 @@
 import argparse
 import json
 import os
+import subprocess
+import sys
+import textwrap
 import tempfile
 import unittest
 import urllib.error
@@ -15,6 +18,41 @@ class ZeaburWatchdogTests(unittest.TestCase):
         workflow = Path(".github/workflows/zeabur-watchdog.yml").read_text(encoding="utf-8")
         self.assertNotIn("steps.preflight.outputs.ready", workflow)
         self.assertIn("the independent customer-service audit will still run", workflow)
+
+    def test_public_workflow_logs_only_validated_aggregates(self):
+        workflow = Path(".github/workflows/zeabur-watchdog.yml").read_text(encoding="utf-8")
+        self.assertIn("python scripts/zeabur_watchdog.py >/dev/null 2>&1", workflow)
+        self.assertNotIn("CS_AUDIT_APP_TOKEN:", workflow)
+        self.assertNotIn("CS_AUDIT_TABLE_ID:", workflow)
+        evaluator = textwrap.dedent(workflow.split("name: Evaluate watchdog result", 1)[1].split("python - <<'PY'\n", 1)[1].rsplit("PY", 1)[0])
+        private = "https://example.invalid/base/PRIVATE_RECORD"
+        cases = [
+            ({"ok": True, "business_ok": False, "notification_failed": False,
+              "alert_sent": True, "issue_count": 11, "issues": [{"key": private}],
+              "cs_outbound_audit": {"error": private}}, 0, {"ok": True,
+              "business_ok": False, "notification_failed": False,
+              "alert_sent": True, "issue_count": 11}),
+            ({"ok": False, "issue_count": private, "alert_sent": private,
+              "fatal": private}, 2, {"ok": False}),
+            ({"ok": private, "business_ok": private, "issue_count": True}, 2, {}),
+        ]
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / ".watchdog-state" / "zeabur_watchdog_summary.json"
+            path.parent.mkdir()
+            for payload, code, expected in cases:
+                path.write_text(json.dumps(payload), encoding="utf-8")
+                result = subprocess.run([sys.executable, "-c", evaluator], cwd=temp,
+                    capture_output=True, text=True, env={**os.environ, "WATCHDOG_FAIL_ON_ISSUE": "true"})
+                self.assertEqual(code, result.returncode, result.stderr)
+                self.assertNotIn(private, result.stdout + result.stderr)
+                self.assertEqual(expected, json.loads(result.stdout.splitlines()[0]))
+            path.write_text(private, encoding="utf-8")
+            result = subprocess.run([sys.executable, "-c", evaluator], cwd=temp, capture_output=True, text=True)
+            self.assertEqual(2, result.returncode)
+            self.assertNotIn(private, result.stdout + result.stderr)
+            path.unlink()
+            result = subprocess.run([sys.executable, "-c", evaluator], cwd=temp, capture_output=True, text=True)
+            self.assertEqual(2, result.returncode)
 
     @mock.patch.dict(os.environ, {"CS_AUDIT_NOT_BEFORE_MS": "2000"}, clear=True)
     def test_cs_outbound_audit_uses_cutover_and_tracks_anomaly_until_fixed(self):

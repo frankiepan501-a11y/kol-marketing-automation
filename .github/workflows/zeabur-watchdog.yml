@@ -51,8 +51,7 @@ jobs:
           WATCHDOG_SUMMARY_FILE: .watchdog-state/zeabur_watchdog_summary.json
           WATCHDOG_CS_ONLY: "true"
           WATCHDOG_CHECK_CS_OUTBOUND: "true"
-          CS_AUDIT_APP_TOKEN: "J2fibLgBZaLGTNsQOPHcQXLonZe"
-          CS_AUDIT_TABLE_ID: "tblAhXMA9uDbGEMS"
+          # Use the identical script defaults; do not echo Base identifiers in the Actions environment.
           CS_AUDIT_NOT_BEFORE_MS: "1788953431000"
           WATCHDOG_ALERT_COOLDOWN_MINUTES: "60"
           WATCHDOG_FAIL_ON_ISSUE: "false"
@@ -64,7 +63,9 @@ jobs:
           # Never let a previous cached summary make a failed run look healthy.
           Path(".watchdog-state/zeabur_watchdog_summary.json").unlink(missing_ok=True)
           PY
-          python scripts/zeabur_watchdog.py
+          # Public runners must never print record links, payloads or raw exceptions.
+          # Preserve the command exit status; the evaluator below prints only aggregates.
+          python scripts/zeabur_watchdog.py >/dev/null 2>&1
 
       - name: Save watchdog state
         if: always()
@@ -88,11 +89,30 @@ jobs:
               print("watchdog summary missing")
               sys.exit(2)
 
-          with open(path, "r", encoding="utf-8") as fh:
-              summary = json.load(fh)
+          try:
+              with open(path, "r", encoding="utf-8") as fh:
+                  summary = json.load(fh)
+              if not isinstance(summary, dict):
+                  raise ValueError("invalid summary")
+          except (OSError, ValueError, TypeError):
+              print("watchdog summary unreadable or invalid")
+              sys.exit(2)
 
-          if not summary.get("ok", False) and os.getenv("WATCHDOG_FAIL_ON_ISSUE", "true").lower() == "true":
-              print(f"watchdog found {summary.get('issue_count', 0)} issue(s)")
+          # Strict allowlist: never print strings, nested objects, IDs or exceptions
+          # from the audit summary, even when a run fails or is a dry run.
+          public = {}
+          for key in ("ok", "business_ok", "notification_failed", "alert_sent"):
+              value = summary.get(key)
+              if type(value) is bool:
+                  public[key] = value
+          for key in ("issue_count", "deployment_issue_count"):
+              value = summary.get(key)
+              if type(value) is int and value >= 0:
+                  public[key] = value
+          print(json.dumps(public, sort_keys=True))
+
+          if summary.get("ok") is not True and os.getenv("WATCHDOG_FAIL_ON_ISSUE", "true").lower() == "true":
+              print("watchdog found issues")
               sys.exit(2)
 
           print("watchdog result accepted")
